@@ -42,6 +42,9 @@
 
 Zero FFmpeg subprocess wrappers are used.
 
+> [!IMPORTANT]
+> **Clips straight from a Nikon Z8 or Z9 can't be converted yet without an extra decoder.** They use compressed TicoRAW, which needs a separately licensed plugin that isn't included. Without it you can read their metadata, but not preview or convert them. Synthetic samples and uncompressed 12, 14 and 16-bit Bayer `.nev` files work out of the box. Built-in support is being [investigated](docs/R3D_SDK_SPIKE.md).
+
 ---
 
 ## Key Features (v0.2.1)
@@ -99,8 +102,11 @@ nev2prores \
   --ev <OPTIONAL_EXPOSURE_STOPS_FLOAT> \
   --scale <full|half> \
   --fcpxml \
-  --inspect-only
+  --inspect-only \
+  --json
 ```
+
+`--json` makes the output machine-readable. With `--inspect-only` it prints one JSON document (`{"clips": [...]}`). Otherwise it prints one event per line: `started`, `progress`, `completed` or `error`. Errors have a stable `code`, and the exit status is non-zero.
 
 ### Generate a Synthetic 14-Bit RGGB `.nev` Sample & Transcode to ProRes 4444 XQ
 ```bash
@@ -115,6 +121,73 @@ cargo run --release --bin nev2prores -- \
   --ev 0.5 \
   --fcpxml
 ```
+
+---
+
+## Use with Claude
+
+`nev2prores-mcp` is a local [MCP](https://modelcontextprotocol.io) server that lets Claude list, inspect, preview and convert clips. It uses the same library as the app and talks over stdio. It opens no network port.
+
+### Install
+
+The server is inside the app bundle. With `nev2prores.app` in `/Applications`, run:
+
+```bash
+claude mcp add nev2prores -- /Applications/nev2prores.app/Contents/MacOS/nev2prores-mcp
+```
+
+Add `--scope user` after `add` to make it available in every project, not just the current one.
+
+To build it from source instead:
+
+```bash
+./scripts/bundle_macos_app.sh
+cp -R dist/nev2prores.app /Applications/
+```
+
+For development, `cargo build --release --bin nev2prores-mcp` is enough. Register the absolute path of `target/release/nev2prores-mcp`.
+
+### Tools
+
+| Tool | What it does |
+| :-- | :-- |
+| `list_clips(dir, recursive?)` | Every `.nev` with size, duration, fps, resolution and proxy `.MP4` path |
+| `inspect_clip(path)` | Metadata, plus `decodable`: `native`, `plugin` or `unsupported`, with the reason |
+| `transcode(path, out_dir, codec, in_seconds?, out_seconds?, kelvin?, tint?, ev?, scale?, lut_path?, fcpxml?)` | Starts a background job and returns its `job_id` |
+| `transcode_batch(items)` | One `job_id` per item, run one after another |
+| `job_status(job_id)` | Progress, frames done, ETA, output paths, error |
+| `cancel_job(job_id)` | Stops the job and removes its partial `.mov` |
+| `render_frame(path, seconds, scale?, view?, out_path?)` | One frame as a PNG, inline (at most 1280 px wide) or written to `out_path` |
+| `proxy_to_source_time(proxy_path, seconds)` | The matching frame and time in the `.nev` |
+
+`codec` is `prores4444xq`, `prores4444`, `prores422hq` or `raw16`.
+
+### Good to know
+
+- **Compressed camera clips need a decoder.** Real Z8/Z9 N-RAW returns `unsupported_bitstream` unless a licensed `libticoraw_bridge.dylib` is installed (`NEV2PRORES_TICORAW_DYLIB`). `list_clips`, `inspect_clip` and `proxy_to_source_time` still work.
+- **Times are seconds from the first frame**, not timecode. In and out points snap to the nearest frame boundary, and the out point is exclusive. Only the frames in the range are read and decoded; audio, timecode and FCPXML are cut to match.
+- **Ranges get their own file name**, such as `CLIP_f000120-000360.mov` (end frame exclusive). The MCP server never replaces an existing file; it returns `output_exists`.
+- **`lut_path` is baked in.** It expects an N-Log to Rec. 709 `.cube`. The file gets a `_LUT` suffix and is tagged Rec. 709. Leave it out to keep gradable N-Log.
+- **Jobs belong to the session.** When the Claude session ends, the running job is cancelled and its partial file removed.
+- **Errors are JSON**: `{"error": {"code", "message", "hint"}}`.
+
+### Proxy and RAW alignment
+
+`proxy_to_source_time` compares both files on every call and reports the `basis` it used:
+
+1. `frame_index`: same frame count and rate, so proxy frame N is RAW frame N. This is `exact` unless both files have timecode and it disagrees.
+2. `timecode`: the lengths differ, so the files are aligned by their timecode tracks.
+3. `elapsed_time`: there is no usable timecode, so both files are assumed to start together.
+
+The last two are marked `approximate` and come with a warning. The `comparison` field holds the numbers. MP4 edit lists are not applied. This logic is tested on synthetic clips only; whether Z8 proxies share timecode and frame count with their RAW clips has not been confirmed on a real pair yet.
+
+### Try it without a camera clip
+
+```bash
+cargo run --release --bin nev2prores -- --generate-sample --sample-frames 96 --input ./sample.nev --inspect-only
+```
+
+This writes a 4-second synthetic clip. Then ask Claude to list the clips in that folder, inspect the sample, and convert seconds 1 to 3.
 
 ---
 

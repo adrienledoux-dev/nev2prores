@@ -35,6 +35,9 @@ pub struct NikonMetadata {
     pub camera_model: String,
     /// SMPTE timecode string (`HH:MM:SS:FF` or `HH:MM:SS;FF`), populated from `tmcd` track if present.
     pub timecode: Option<String>,
+    /// Tags actually read from the file. Every other field above still holds a built-in default,
+    /// which must not be reported as camera data.
+    pub recorded_tags: Vec<u16>,
 }
 
 impl Default for NikonMetadata {
@@ -51,11 +54,17 @@ impl Default for NikonMetadata {
             color_temperature_kelvin: 5600,
             camera_model: "NIKON Z 9".to_string(),
             timecode: None,
+            recorded_tags: Vec::new(),
         }
     }
 }
 
 impl NikonMetadata {
+    /// True if any of `tags` was read from the file.
+    pub fn has_tag(&self, tags: &[u16]) -> bool {
+        tags.iter().any(|t| self.recorded_tags.contains(t))
+    }
+
     /// Returns the RGGB white balance multipliers `[R_gain, G1_gain, G2_gain, B_gain]`
     /// reordered from Nikon's `WB_RBLevels` `[R_gain, B_gain, G1_gain, G2_gain]`.
     pub fn rggb_wb_gains(&self) -> [f32; 4] {
@@ -269,6 +278,7 @@ fn parse_ifd(
                     }
                     meta.wb_rb_levels = levels;
                     has_wb_gains = true;
+                    meta.recorded_tags.push(tag);
                 }
             }
             // Tag 0x003D: BlackLevel (4 u16 RGGB sensor black levels)
@@ -279,6 +289,7 @@ fn parse_ifd(
                         *black = endian.read_u16(&value_slice[k * 2..k * 2 + 2]);
                     }
                     meta.black_level = blacks;
+                    meta.recorded_tags.push(tag);
                     // Infer 14-bit vs 12-bit white level if black level is around 600 vs 150
                     if blacks[0] >= 400 && meta.white_level == 4095 {
                         meta.white_level = 16383;
@@ -300,7 +311,10 @@ fn parse_ifd(
                     }
                 } else if field_type == 4 && value_slice.len() >= 4 {
                     meta.iso_speed = endian.read_u32(&value_slice[0..4]);
+                } else {
+                    continue;
                 }
+                meta.recorded_tags.push(tag);
             }
             // Tag 0x829A (ExposureTime rational)
             0x829A => {
@@ -309,6 +323,7 @@ fn parse_ifd(
                     let den = endian.read_u32(&value_slice[4..8]);
                     if num > 0 && den > 0 {
                         meta.shutter_speed = (num, den);
+                        meta.recorded_tags.push(tag);
                     }
                 }
             }
@@ -332,6 +347,7 @@ fn parse_ifd(
                     if min_fl > 0.0 {
                         meta.focal_length_mm = Some(min_fl);
                         meta.aperture_fstop = Some(min_f);
+                        meta.recorded_tags.push(tag);
                         if (max_fl - min_fl).abs() < 0.1 {
                             meta.lens_model = format!("NIKKOR Z {:.0}mm f/{:.1}", min_fl, min_f);
                         } else if (max_f - min_f).abs() < 0.1 {
@@ -348,6 +364,7 @@ fn parse_ifd(
                     let s = parse_ascii_tag(value_slice);
                     if !s.is_empty() {
                         meta.lens_model = s;
+                        meta.recorded_tags.push(tag);
                     }
                 }
             }
@@ -357,6 +374,7 @@ fn parse_ifd(
                     let s = parse_ascii_tag(value_slice);
                     if !s.is_empty() {
                         meta.lens_model = s;
+                        meta.recorded_tags.push(tag);
                     }
                 }
             }
@@ -366,6 +384,7 @@ fn parse_ifd(
                     let s = parse_ascii_tag(value_slice);
                     if !s.is_empty() {
                         meta.camera_model = s;
+                        meta.recorded_tags.push(tag);
                     }
                 }
             }
@@ -376,12 +395,14 @@ fn parse_ifd(
                     if (1500..=25000).contains(&k) {
                         meta.color_temperature_kelvin = k;
                         has_explicit_kelvin = true;
+                        meta.recorded_tags.push(tag);
                     }
                 } else if field_type == 4 && value_slice.len() >= 4 {
                     let k = endian.read_u32(&value_slice[0..4]);
                     if (1500..=25000).contains(&k) {
                         meta.color_temperature_kelvin = k;
                         has_explicit_kelvin = true;
+                        meta.recorded_tags.push(tag);
                     }
                 }
             }
@@ -556,6 +577,14 @@ pub fn nikon_nlog_decode(v: f32) -> f32 {
     } else {
         ((y - 619.0) / 150.0).exp()
     }
+}
+
+/// Converts normalized Nikon N-Log `[0.0, 1.0]` back to scene-linear via the official N-Log inverse
+/// and applies a soft filmic Rec.709 monitoring tone curve.
+pub fn nlog_to_display_gamma(v: f32) -> f32 {
+    let linear = nikon_nlog_decode(v);
+    let mapped = linear / (1.0 + linear * 0.35);
+    mapped.powf(1.0 / 2.2).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]

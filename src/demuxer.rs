@@ -66,6 +66,8 @@ pub struct NevDemuxedContainer {
     pub width: u32,
     pub height: u32,
     pub bit_depth: u16,
+    /// False when the file does not state a sensor bit depth and `bit_depth` is an assumption.
+    pub bit_depth_recorded: bool,
     pub timescale: u32,
     pub duration: u64,
     pub frames: Vec<FrameDescriptor>,
@@ -202,6 +204,7 @@ struct RawTrackData {
     stsd_width: u16,
     stsd_height: u16,
     bit_depth: u16,
+    bit_depth_recorded: bool,
     // Audio stsd fields
     audio_channels: u16,
     audio_sample_bits: u16,
@@ -259,7 +262,8 @@ pub fn demux_nev_reader<R: Read + Seek>(reader: &mut R) -> Result<NevDemuxedCont
                 )?;
             }
             b"udta" => {
-                parse_udta_box(reader, box_hdr.end_offset(), &mut ncdt_metadata)?;
+                // Vendor data is optional: a layout we cannot walk must not hide the clip.
+                let _ = parse_udta_box(reader, box_hdr.end_offset(), &mut ncdt_metadata);
             }
             _ => {
                 // Zero-copy skip over `mdat`, `free`, `wide`, etc.
@@ -317,6 +321,7 @@ pub fn demux_nev_reader<R: Read + Seek>(reader: &mut R) -> Result<NevDemuxedCont
         width,
         height,
         bit_depth,
+        bit_depth_recorded: video_track.bit_depth_recorded,
         timescale: video_track.timescale.max(1),
         duration: video_track.duration,
         frames,
@@ -340,7 +345,7 @@ fn parse_moov_box<R: Read + Seek>(
                 tracks.push(track);
             }
             b"udta" => {
-                parse_udta_box(reader, hdr.end_offset(), ncdt_metadata)?;
+                let _ = parse_udta_box(reader, hdr.end_offset(), ncdt_metadata);
             }
             _ => {}
         }
@@ -556,7 +561,9 @@ fn parse_stsd_box<R: Read + Seek>(
             if entry.len() >= 84 {
                 let depth = u16::from_be_bytes([entry[82], entry[83]]);
                 if depth == 12 || depth == 14 || depth == 16 || depth == 24 {
+                    // 24 is the generic QuickTime "colour" depth, not a sensor bit depth.
                     track.bit_depth = if depth == 24 { 12 } else { depth };
+                    track.bit_depth_recorded = depth != 24;
                 }
             }
         }
@@ -885,25 +892,45 @@ fn resolve_timecode_track<R: Read + Seek>(
     reader.read_exact(&mut tc_bytes)?;
     let frame_number = u32::from_be_bytes(tc_bytes);
 
-    let num_frames = track.tmcd_num_frames.max(24) as u32;
-    let ff = frame_number % num_frames;
-    let total_seconds = frame_number / num_frames;
-    let ss = total_seconds % 60;
-    let mm = (total_seconds / 60) % 60;
-    let hh = total_seconds / 3600;
-
-    let drop_frame = (track.tmcd_flags & 0x0001) != 0;
-    let sep = if drop_frame { ';' } else { ':' };
-    let timecode_str = format!("{:02}:{:02}:{:02}{}{:02}", hh, mm, ss, sep, ff);
+    // Trust what the camera wrote and fall back to 24 fps only for fields that are missing.
+    let or_default = |v: u32, default: u32| if v > 0 { v } else { default };
+    let num_frames = or_default(track.tmcd_num_frames as u32, 24);
 
     Ok(TimecodeTrackInfo {
         flags: track.tmcd_flags,
-        timescale: track.tmcd_timescale.max(track.timescale).max(24000),
-        frame_duration: track.tmcd_frame_duration.max(1001),
+        timescale: or_default(track.tmcd_timescale, or_default(track.timescale, 24000)),
+        frame_duration: or_default(track.tmcd_frame_duration, 1001),
         num_frames: num_frames as u8,
         frame_number,
-        timecode_str,
+        timecode_str: format_timecode(frame_number, num_frames, track.tmcd_flags),
     })
+}
+
+/// Formats a `tmcd` frame counter as `HH:MM:SS:FF`, or `HH:MM:SS;FF` for drop-frame (flag bit 0).
+pub fn format_timecode(frame_number: u32, num_frames: u32, flags: u32) -> String {
+    let fps = num_frames.max(1) as u64;
+    let drop_frame = (flags & 0x0001) != 0;
+    let mut n = frame_number as u64;
+    if drop_frame {
+        // Drop-frame skips 2 labels per 30 fps each minute, except every tenth minute.
+        let dropped = fps / 15;
+        let per_minute = fps * 60 - dropped;
+        let per_ten_minutes = fps * 600 - dropped * 9;
+        let (tens, rest) = (n / per_ten_minutes, n % per_ten_minutes);
+        n += dropped * 9 * tens;
+        if rest >= fps * 60 {
+            n += dropped * ((rest - fps * 60) / per_minute + 1);
+        }
+    }
+    let secs = n / fps;
+    format!(
+        "{:02}:{:02}:{:02}{}{:02}",
+        (secs / 3600) % 24,
+        (secs / 60) % 60,
+        secs % 60,
+        if drop_frame { ';' } else { ':' },
+        n % fps
+    )
 }
 
 // ============================================================================
@@ -1277,6 +1304,15 @@ mod tests {
         assert!((container.metadata.wb_rb_levels[0] - 2.05).abs() < 1e-3);
         assert_eq!(container.metadata.timecode.as_deref(), Some("01:00:00:00"));
         assert!(container.audio_track.is_some());
+    }
+
+    #[test]
+    fn test_format_timecode_drop_and_non_drop() {
+        assert_eq!(format_timecode(86_400, 24, 0), "01:00:00:00");
+        assert_eq!(format_timecode(1799, 30, 1), "00:00:59;29");
+        assert_eq!(format_timecode(1800, 30, 1), "00:01:00;02");
+        assert_eq!(format_timecode(17_982, 30, 1), "00:10:00;00");
+        assert_eq!(format_timecode(107_892, 30, 1), "01:00:00;00");
     }
 
     #[test]

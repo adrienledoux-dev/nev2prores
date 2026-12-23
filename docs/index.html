@@ -6,12 +6,12 @@
   <!-- MANDATORY: Declare support for both light and dark themes -->
   <meta name="color-scheme" content="light dark">
   <title>nev2prores Studio — Native macOS Nikon N-RAW (.nev) to 12-Bit ProRes 4444 &amp; N-Log</title>
-  <meta name="description" content="Open-source native macOS Apple Silicon transcoder and scene-linear RAW grading studio for Nikon Z8 / Z9 .nev files to 12-bit Apple ProRes 4444 and N-Log / Rec. 2020.">
+  <meta name="description" content="Open-source macOS app for grading uncompressed Nikon .nev video and exporting 12-bit Apple ProRes 4444 in N-Log / Rec. 2020. Compressed Z8 / Z9 clips need a separate decoder plugin.">
   <meta name="robots" content="index, follow">
   <link rel="canonical" href="https://adrienledoux-dev.github.io/nev2prores/">
   <meta property="og:type" content="website">
   <meta property="og:title" content="nev2prores Studio — Nikon N-RAW (.nev) to 12-Bit ProRes 4444 for macOS">
-  <meta property="og:description" content="Free, open-source Apple Silicon RAW grading studio &amp; CLI for Nikon Z8 / Z9 .nev video to 12-bit ProRes 4444, N-Log / Rec. 2020, and Final Cut Pro FCPXML v1.11.">
+  <meta property="og:description" content="Free, open-source Apple Silicon RAW grading studio &amp; CLI for uncompressed Nikon .nev video to 12-bit ProRes 4444, N-Log / Rec. 2020, and Final Cut Pro FCPXML v1.11.">
   <meta property="og:url" content="https://adrienledoux-dev.github.io/nev2prores/">
   <meta property="og:image" content="https://adrienledoux-dev.github.io/nev2prores/logo.png">
   <link rel="icon" type="image/png" href="logo.png">
@@ -578,6 +578,15 @@
       </p>
     </section>
 
+    <section id="supported-clips">
+      <div class="callout">
+        <strong>Which clips work today</strong>
+        <p style="margin-block-end: 0;">
+          Clips straight from a Nikon Z8 or Z9 use compressed TicoRAW and can't be previewed or converted yet without a separately licensed decoder plugin, which isn't included. You can still read their metadata. Uncompressed 12, 14 and 16-bit Bayer <code>.nev</code> files and the built-in sample clip work out of the box.
+        </p>
+      </div>
+    </section>
+
     <section id="pipeline">
       <div class="section-header">
         <h2>4-Stage Native Apple Silicon Pipeline</h2>
@@ -597,7 +606,7 @@
           <span class="step-badge">STAGE 02 • RAYON CPU POOL</span>
           <h3>12-Bit &amp; 14-Bit TicoRAW Bitstream Pipeline</h3>
           <p>
-            Parallel 12-bit &amp; 14-bit RGGB frame unpacking across Apple Silicon P-cores using a bounded ring buffer so RAM stays flat even on 100+ GB 8K clips, with optional <code>NEV2PRORES_TICORAW_DYLIB</code> C ABI plugin loading.
+            Parallel 12-bit &amp; 14-bit RGGB frame unpacking across Apple Silicon P-cores using a bounded ring buffer so RAM stays flat even on 100+ GB 8K clips, with optional <code>NEV2PRORES_TICORAW_DYLIB</code> plugin loading, which compressed camera clips require.
           </p>
         </article>
         <article class="card">

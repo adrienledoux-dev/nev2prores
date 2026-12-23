@@ -256,3 +256,43 @@ kernel void debayer_nlog_ayuv16(
     uint out_idx = gid.y * u.out_stride_elements + gid.x;
     ayuv_out[out_idx] = ushort4(a16, y16, cb16, cr16);
 }
+
+/// Matches `LutUniforms` in `src/metal_pipeline.rs` (`#[repr(C)]`).
+struct LutUniforms {
+    uint width;
+    uint height;
+    uint stride_elements; // Row stride in `half4` pixels
+    uint size;            // LUT edge length
+    float4 domain_min;
+    float4 domain_max;
+};
+
+/// Applies a 3D `.cube` LUT in place to N-Log `half4` RGBA, with the same trilinear interpolation as
+/// `CubeLut3D::apply` (R-fastest table order).
+kernel void apply_cube_lut_rgba16f(
+    device half4* rgba [[buffer(0)]],
+    device const float4* table [[buffer(1)]],
+    constant LutUniforms& u [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.width || gid.y >= u.height) {
+        return;
+    }
+    uint px = gid.y * u.stride_elements + gid.x;
+
+    float3 span = max(u.domain_max.xyz - u.domain_min.xyz, float3(1e-6f));
+    float3 pos = clamp((float3(rgba[px].xyz) - u.domain_min.xyz) / span, 0.0f, 1.0f) * float(u.size - 1);
+    uint3 lo = uint3(floor(pos));
+    uint3 hi = min(lo + 1, uint3(u.size - 1));
+    float3 f = pos - float3(lo);
+
+    #define LUT(r, g, b) table[((b) * u.size + (g)) * u.size + (r)].xyz
+    float3 c00 = mix(LUT(lo.x, lo.y, lo.z), LUT(hi.x, lo.y, lo.z), f.x);
+    float3 c10 = mix(LUT(lo.x, hi.y, lo.z), LUT(hi.x, hi.y, lo.z), f.x);
+    float3 c01 = mix(LUT(lo.x, lo.y, hi.z), LUT(hi.x, lo.y, hi.z), f.x);
+    float3 c11 = mix(LUT(lo.x, hi.y, hi.z), LUT(hi.x, hi.y, hi.z), f.x);
+    #undef LUT
+
+    float3 mapped = clamp(mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z), 0.0f, 1.0f);
+    rgba[px] = half4(half3(mapped), 1.0h);
+}
