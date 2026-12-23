@@ -135,7 +135,9 @@ mkdir -p "$BUNDLE_DIR/Contents/Resources"
 
 cp "target/release/nev2prores-ui" "$BUNDLE_DIR/Contents/MacOS/nev2prores-ui"
 cp "target/release/nev2prores" "$BUNDLE_DIR/Contents/MacOS/nev2prores"
-chmod +x "$BUNDLE_DIR/Contents/MacOS/nev2prores-ui" "$BUNDLE_DIR/Contents/MacOS/nev2prores"
+cp "target/release/nev2prores-mcp" "$BUNDLE_DIR/Contents/MacOS/nev2prores-mcp"
+chmod +x "$BUNDLE_DIR/Contents/MacOS/nev2prores-ui" "$BUNDLE_DIR/Contents/MacOS/nev2prores" \
+    "$BUNDLE_DIR/Contents/MacOS/nev2prores-mcp"
 
 printf "APPL????" > "$BUNDLE_DIR/Contents/PkgInfo"
 
@@ -212,6 +214,9 @@ if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
     codesign --force --options runtime --timestamp \
         --sign "$APPLE_SIGNING_IDENTITY" \
         "$BUNDLE_DIR/Contents/MacOS/nev2prores"
+    codesign --force --options runtime --timestamp \
+        --sign "$APPLE_SIGNING_IDENTITY" \
+        "$BUNDLE_DIR/Contents/MacOS/nev2prores-mcp"
     codesign --force --options runtime --timestamp \
         --sign "$APPLE_SIGNING_IDENTITY" \
         "$BUNDLE_DIR/Contents/MacOS/nev2prores-ui"
