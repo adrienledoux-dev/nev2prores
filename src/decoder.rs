@@ -139,6 +139,39 @@ impl Drop for DynamicTicoRawPlugin {
     }
 }
 
+/// Frame layouts the built-in decoder can unpack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeLayout {
+    Tico12,
+    TicoWavelet53,
+    Tico14,
+    Unpacked16,
+    Packed14,
+    Packed12,
+}
+
+impl NativeLayout {
+    /// Identifies a frame from its first 16 bytes and total size, without reading the rest.
+    /// Returns `None` for proprietary camera bitstreams.
+    pub fn identify(header: &[u8], byte_len: usize, width: usize, height: usize) -> Option<Self> {
+        if byte_len >= 16 && header.len() >= 8 && &header[0..4] == TICORAW_MAGIC {
+            match u32::from_le_bytes([header[4], header[5], header[6], header[7]]) {
+                1 => return Some(Self::Tico12),
+                2 => return Some(Self::TicoWavelet53),
+                3 => return Some(Self::Tico14),
+                _ => {}
+            }
+        }
+        let num_pixels = width * height;
+        match byte_len {
+            n if n == num_pixels * 2 => Some(Self::Unpacked16),
+            n if n == num_pixels * 7 / 4 => Some(Self::Packed14),
+            n if n == num_pixels * 3 / 2 => Some(Self::Packed12),
+            _ => None,
+        }
+    }
+}
+
 /// Native multithreaded TicoRAW / Nikon N-RAW decoder implementation.
 ///
 /// Supports:
@@ -187,42 +220,31 @@ impl TicoRawDecoder for NativeTicoRawDecoder {
         }
         let num_pixels = width * height;
 
-        // Case 1: TICO line-based subband / packed 12-bit or 14-bit / LeGall 5/3 wavelet bitstream
-        if bitstream.len() >= 16 && &bitstream[0..4] == TICORAW_MAGIC {
-            let mode = u32::from_le_bytes([bitstream[4], bitstream[5], bitstream[6], bitstream[7]]);
-            let payload = &bitstream[16..];
-            if mode == 1 {
-                return unpack_12bit_parallel(payload, width, height);
-            } else if mode == 2 {
-                return decode_levo_53_wavelet_parallel(payload, width, height);
-            } else if mode == 3 {
-                return unpack_14bit_parallel(payload, width, height);
+        // Cases 1-4: layouts unpacked natively
+        match NativeLayout::identify(bitstream, bitstream.len(), width, height) {
+            Some(NativeLayout::Tico12) => {
+                return unpack_12bit_parallel(&bitstream[16..], width, height)
             }
-        }
-
-        // Case 2: Unpacked 16-bit RGGB buffer (`width * height * 2` bytes — supports 12-bit, 14-bit, and 16-bit)
-        if bitstream.len() == num_pixels * 2 {
-            let mut out = vec![0u16; num_pixels];
-            out.par_chunks_mut(width)
-                .enumerate()
-                .for_each(|(row, dst_row)| {
-                    let src_off = row * width * 2;
-                    let src = &bitstream[src_off..src_off + width * 2];
-                    for (col, dst) in dst_row.iter_mut().enumerate() {
-                        *dst = u16::from_le_bytes([src[col * 2], src[col * 2 + 1]]);
-                    }
-                });
-            return Ok(out);
-        }
-
-        // Case 3: Packed 14-bit RGGB buffer (`width * height * 7 / 4` bytes -> 4 pixels per 7 bytes)
-        if bitstream.len() == (num_pixels * 7) / 4 {
-            return unpack_14bit_parallel(bitstream, width, height);
-        }
-
-        // Case 4: Packed 12-bit RGGB buffer (`width * height * 3 / 2` bytes -> 2 pixels per 3 bytes)
-        if bitstream.len() == (num_pixels * 3) / 2 {
-            return unpack_12bit_parallel(bitstream, width, height);
+            Some(NativeLayout::TicoWavelet53) => {
+                return decode_levo_53_wavelet_parallel(&bitstream[16..], width, height)
+            }
+            Some(NativeLayout::Tico14) => {
+                return unpack_14bit_parallel(&bitstream[16..], width, height)
+            }
+            Some(NativeLayout::Packed14) => return unpack_14bit_parallel(bitstream, width, height),
+            Some(NativeLayout::Packed12) => return unpack_12bit_parallel(bitstream, width, height),
+            Some(NativeLayout::Unpacked16) => {
+                let mut out = vec![0u16; num_pixels];
+                out.par_chunks_mut(width)
+                    .zip(bitstream.par_chunks(width * 2))
+                    .for_each(|(dst_row, src)| {
+                        for (dst, px) in dst_row.iter_mut().zip(src.as_chunks::<2>().0) {
+                            *dst = u16::from_le_bytes(*px);
+                        }
+                    });
+                return Ok(out);
+            }
+            None => {}
         }
 
         // Case 5: Delegate to external `libticoraw_bridge.dylib` plugin if loaded

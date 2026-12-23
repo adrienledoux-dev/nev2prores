@@ -35,7 +35,11 @@ pub fn generate_fcpxml_v1_11(
     let start_ticks = container
         .timecode_track
         .as_ref()
-        .map(|tc| (tc.frame_number as u64) * (frame_dur as u64))
+        .map(|tc| {
+            // The timecode track may count at a different rate than the video (e.g. 30 vs 120 fps).
+            let ticks = tc.start_seconds() * timescale as f64;
+            (ticks / frame_dur as f64).round() as u64 * frame_dur as u64
+        })
         .unwrap_or(0);
 
     let has_audio = if container.audio_track.is_some() {

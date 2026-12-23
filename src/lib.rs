@@ -6,6 +6,7 @@ pub mod gui;
 pub mod lut;
 pub mod metadata;
 pub mod metal_pipeline;
+pub mod range;
 
 use std::fs::File;
 use std::io::BufReader;
