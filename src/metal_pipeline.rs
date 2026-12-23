@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use half::f16;
@@ -9,6 +10,7 @@ use metal::{
 use objc::rc::autoreleasepool;
 use thiserror::Error;
 
+use crate::lut::CubeLut3D;
 use crate::metadata::{compute_wb_color_matrix, NikonMetadata};
 
 /// Embedded Metal compute shader source (`shaders/pipeline.metal`).
@@ -65,6 +67,8 @@ pub struct ColorPipelineParams {
     pub target_kelvin: Option<u32>,
     pub target_tint: Option<f32>,
     pub ev_stops: f32,
+    /// Creative/display LUT baked into the N-Log output. The result is then no longer N-Log.
+    pub lut: Option<Arc<CubeLut3D>>,
 }
 
 impl ColorPipelineParams {
@@ -88,6 +92,7 @@ impl ColorPipelineParams {
             target_kelvin,
             target_tint,
             ev_stops: ev_stops.unwrap_or(0.0),
+            lut: None,
         }
     }
 
@@ -139,6 +144,18 @@ pub struct ColorPipelineUniforms {
     pub color_matrix_row2: [f32; 4],
 }
 
+/// Uniforms for `apply_cube_lut_rgba16f` in `shaders/pipeline.metal`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct LutUniforms {
+    width: u32,
+    height: u32,
+    stride_elements: u32,
+    size: u32,
+    domain_min: [f32; 4],
+    domain_max: [f32; 4],
+}
+
 /// Apple Metal GPU Compute Pipeline for Malvar-He-Cutler 5x5 Demosaicing,
 /// Scene-Linear RAW White Balance / Exposure / Bradford Adaptation, and Nikon N-Log Encoding.
 pub struct MetalColorPipeline {
@@ -146,8 +163,10 @@ pub struct MetalColorPipeline {
     command_queue: CommandQueue,
     pso_rgba16f: ComputePipelineState,
     pso_ayuv16: ComputePipelineState,
+    pso_lut: ComputePipelineState,
     cached_bayer_buffer: Option<(usize, Buffer)>,
     cached_output_buffer: Option<(usize, Buffer)>,
+    cached_lut: Option<(Arc<CubeLut3D>, Buffer)>,
 }
 
 impl MetalColorPipeline {
@@ -175,13 +194,22 @@ impl MetalColorPipeline {
             .new_compute_pipeline_state_with_function(&fn_ayuv16)
             .map_err(MetalPipelineError::PipelineState)?;
 
+        let fn_lut = library
+            .get_function("apply_cube_lut_rgba16f", None)
+            .map_err(MetalPipelineError::PipelineState)?;
+        let pso_lut = device
+            .new_compute_pipeline_state_with_function(&fn_lut)
+            .map_err(MetalPipelineError::PipelineState)?;
+
         Ok(Self {
             device,
             command_queue,
             pso_rgba16f,
             pso_ayuv16,
+            pso_lut,
             cached_bayer_buffer: None,
             cached_output_buffer: None,
+            cached_lut: None,
         })
     }
 
@@ -217,6 +245,21 @@ impl MetalColorPipeline {
         buf
     }
 
+    /// Uploads the LUT table once per LUT.
+    fn cache_lut(&mut self, lut: &Arc<CubeLut3D>) {
+        if matches!(&self.cached_lut, Some((cached, _)) if Arc::ptr_eq(cached, lut)) {
+            return;
+        }
+        let table: Vec<[f32; 4]> = lut.table.iter().map(|&[r, g, b]| [r, g, b, 0.0]).collect();
+        let bytes: &[u8] = bytemuck::cast_slice(&table);
+        let buf = self.device.new_buffer_with_data(
+            bytes.as_ptr() as *const c_void,
+            bytes.len() as u64,
+            MTLResourceOptions::StorageModeShared,
+        );
+        self.cached_lut = Some((lut.clone(), buf));
+    }
+
     /// Dispatches the Metal compute shader directly into a locked `CVPixelBuffer` base address
     /// (`kCVPixelFormatType_64RGBAHalf` or `kCVPixelFormatType_4444AYpCbCr16`).
     ///
@@ -246,6 +289,11 @@ impl MetalColorPipeline {
 
         autoreleasepool(|| {
             self.upload_bayer_shared(bayer_rggb);
+            // The LUT kernel works on RGB, so it does not apply to the AY'CbCr path.
+            let lut = params.lut.as_ref().filter(|_| !use_ayuv16);
+            if let Some(lut) = lut {
+                self.cache_lut(lut);
+            }
 
             // Check if BOTH destination pointer and byte length are page-aligned (4096 bytes)
             // for safe zero-copy MTLBuffer wrapping without mapping past the allocation boundary.
@@ -309,6 +357,29 @@ impl MetalColorPipeline {
 
             encoder.dispatch_thread_groups(grid_groups, threadgroup_size);
             encoder.end_encoding();
+
+            if let (Some(_), Some((lut, table))) = (lut, &self.cached_lut) {
+                let extend = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
+                let lut_uniforms = LutUniforms {
+                    width: uniforms.out_width,
+                    height: uniforms.out_height,
+                    stride_elements: out_stride_elements,
+                    size: lut.size as u32,
+                    domain_min: extend(lut.domain_min),
+                    domain_max: extend(lut.domain_max),
+                };
+                let encoder = cmd_buf.new_compute_command_encoder();
+                encoder.set_compute_pipeline_state(&self.pso_lut);
+                encoder.set_buffer(0, Some(out_buf_ref), 0);
+                encoder.set_buffer(1, Some(table), 0);
+                encoder.set_bytes(
+                    2,
+                    std::mem::size_of::<LutUniforms>() as u64,
+                    bytemuck::bytes_of(&lut_uniforms).as_ptr() as *const c_void,
+                );
+                encoder.dispatch_thread_groups(grid_groups, threadgroup_size);
+                encoder.end_encoding();
+            }
 
             cmd_buf.commit();
             cmd_buf.wait_until_completed();
@@ -383,6 +454,7 @@ mod tests {
             target_kelvin: Some(5600),
             target_tint: Some(0.0),
             ev_stops: 0.0,
+            lut: None,
         };
 
         let rgba_f16 = gpu
@@ -440,6 +512,7 @@ mod tests {
             target_kelvin: Some(5600),
             target_tint: Some(0.0),
             ev_stops: 0.0,
+            lut: None,
         };
 
         let out_0ev = gpu.process_frame_to_rgba16f_vec(&bayer, &params).unwrap();
@@ -478,6 +551,7 @@ mod tests {
             target_kelvin: None,
             target_tint: None,
             ev_stops: 0.0,
+            lut: None,
         };
 
         let rgba_f16 = gpu
@@ -496,5 +570,45 @@ mod tests {
             g,
             b
         );
+    }
+
+    #[test]
+    fn test_metal_gpu_lut_matches_cpu_lut() {
+        // An asymmetric LUT, so swapped axes or table order would show up.
+        let n = 9usize;
+        let mut cube = format!("LUT_3D_SIZE {n}\n");
+        for b in 0..n {
+            for g in 0..n {
+                for r in 0..n {
+                    let [r, g, b] = [r, g, b].map(|v| v as f32 / (n - 1) as f32);
+                    cube += &format!("{} {} {}\n", r * r, 0.5 * g + 0.3 * r, 1.0 - b);
+                }
+            }
+        }
+        let lut = Arc::new(CubeLut3D::parse_cube_str(&cube, "test").unwrap());
+        let bayer: Vec<u16> = (0..128 * 72)
+            .map(|i| 150 + (i * 37 % 3900) as u16)
+            .collect();
+        let mut params = ColorPipelineParams::from_metadata(
+            128,
+            72,
+            &NikonMetadata::default(),
+            ScaleMode::Full,
+            None,
+            None,
+            None,
+        );
+        let mut gpu = MetalColorPipeline::new().expect("Metal GPU should initialize");
+        let nlog = gpu.process_frame_to_rgba16f_vec(&bayer, &params).unwrap();
+        params.lut = Some(lut.clone());
+        let graded = gpu.process_frame_to_rgba16f_vec(&bayer, &params).unwrap();
+
+        for (src, out) in nlog.chunks(4).zip(graded.chunks(4)) {
+            let expected = lut.apply([src[0].to_f32(), src[1].to_f32(), src[2].to_f32()]);
+            for c in 0..3 {
+                let diff = (expected[c].clamp(0.0, 1.0) - out[c].to_f32()).abs();
+                assert!(diff < 0.002, "channel {c}: {expected:?} vs {out:?}");
+            }
+        }
     }
 }

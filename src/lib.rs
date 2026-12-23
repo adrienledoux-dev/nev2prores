@@ -10,6 +10,7 @@ pub mod range;
 
 use std::fs::File;
 use std::io::BufReader;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -20,10 +21,11 @@ use anyhow::{Context, Result};
 use crate::decoder::{BoundedDecodePipeline, NativeTicoRawDecoder};
 use crate::demuxer::{build_synthetic_nev_with_bit_depth, demux_nev_file, NevDemuxedContainer};
 use crate::encoder::{
-    encode_uncompressed_b64a_frame_with_metal, ProResCodec, QuickTimeMovWriter,
+    encode_uncompressed_b64a_frame_with_metal, OutputColor, ProResCodec, QuickTimeMovWriter,
     VideoToolboxProResEncoder,
 };
 use crate::fcpxml::write_fcpxml_sidecar;
+use crate::lut::CubeLut3D;
 use crate::metal_pipeline::{ColorPipelineParams, MetalColorPipeline, ScaleMode};
 
 /// Complete configuration options for a transcode job.
@@ -36,6 +38,14 @@ pub struct TranscodeOptions {
     pub scale: ScaleMode,
     pub emit_fcpxml: bool,
     pub ring_buffer_capacity: usize,
+    /// In point in seconds from the first frame (`None` = start of clip).
+    pub in_seconds: Option<f64>,
+    /// Out point in seconds, exclusive (`None` = end of clip).
+    pub out_seconds: Option<f64>,
+    /// 3D LUT baked into the picture. The output is then tagged Rec. 709 instead of N-Log.
+    pub lut: Option<Arc<CubeLut3D>>,
+    /// Replace existing output files. When false, an existing output is an error.
+    pub overwrite: bool,
 }
 
 impl Default for TranscodeOptions {
@@ -48,6 +58,51 @@ impl Default for TranscodeOptions {
             scale: ScaleMode::Full,
             emit_fcpxml: false,
             ring_buffer_capacity: 4,
+            in_seconds: None,
+            out_seconds: None,
+            lut: None,
+            overwrite: true,
+        }
+    }
+}
+
+impl TranscodeOptions {
+    /// Output `.mov` path for `frames` of a clip with `total_frames`. Partial ranges and baked LUTs
+    /// get their own name (`CLIP_f000120-000360_LUT.mov`, end frame exclusive).
+    pub fn output_mov_path(
+        &self,
+        input_nev: &Path,
+        output_dir: &Path,
+        frames: &Range<usize>,
+        total_frames: usize,
+    ) -> PathBuf {
+        let mut name = input_nev
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output")
+            .to_string();
+        if *frames != (0..total_frames) {
+            name += &format!("_f{:06}-{:06}", frames.start, frames.end);
+        }
+        if self.lut.is_some() {
+            name += "_LUT";
+        }
+        output_dir.join(name + ".mov")
+    }
+
+    /// Fails if a file this job would write already exists and `overwrite` is off.
+    pub fn check_outputs(&self, mov_path: &Path) -> std::result::Result<(), TranscodeError> {
+        if self.overwrite {
+            return Ok(());
+        }
+        let fcpxml = self.emit_fcpxml.then(|| mov_path.with_extension("fcpxml"));
+        match [Some(mov_path.to_path_buf()), fcpxml]
+            .into_iter()
+            .flatten()
+            .find(|p| p.exists())
+        {
+            Some(existing) => Err(TranscodeError::OutputExists(existing)),
+            None => Ok(()),
         }
     }
 }
@@ -247,13 +302,17 @@ where
     // Stage 1: Zero-Copy 64-Bit ISO-BMFF Demuxer & NCDT MakerNote Parser
     let container = demux_nev_file(input_nev)
         .with_context(|| format!("Failed to demux '{}'", input_nev.display()))?;
+    let range = container.frame_range(opts.in_seconds, opts.out_seconds)?;
+    let output_mov_path =
+        opts.output_mov_path(input_nev, output_dir, &range, container.frames.len());
+    let container = container.trimmed(range);
     let total_frames = container.frames.len();
 
     let (out_width, out_height) = opts
         .scale
         .output_dimensions(container.width, container.height);
 
-    let params = ColorPipelineParams::from_metadata(
+    let mut params = ColorPipelineParams::from_metadata(
         container.width,
         container.height,
         &container.metadata,
@@ -262,6 +321,8 @@ where
         opts.tint,
         opts.ev,
     );
+    params.lut = opts.lut.clone();
+    let color = OutputColor::for_params(&params);
 
     std::fs::create_dir_all(output_dir).with_context(|| {
         format!(
@@ -270,11 +331,7 @@ where
         )
     })?;
 
-    let stem = input_nev
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output");
-    let output_mov_path = output_dir.join(format!("{}.mov", stem));
+    opts.check_outputs(&output_mov_path)?;
 
     // Stage 2: Multithreaded TicoRAW Bitstream Decoder (bounded channel + rayon worker pool)
     let mut raw_decoder = NativeTicoRawDecoder::new();
@@ -293,8 +350,14 @@ where
     // Stage 4: Hardware VideoToolbox ProRes Session (if ProRes) + 64-Bit QuickTime `.mov` Writer
     let mut vt_encoder = if opts.codec.is_hardware_prores() {
         Some(
-            VideoToolboxProResEncoder::new(out_width, out_height, container.timescale, opts.codec)
-                .context("Failed to initialize Apple VideoToolbox ProRes hardware session")?,
+            VideoToolboxProResEncoder::new(
+                out_width,
+                out_height,
+                container.timescale,
+                opts.codec,
+                color,
+            )
+            .context("Failed to initialize Apple VideoToolbox ProRes hardware session")?,
         )
     } else {
         None
@@ -308,6 +371,7 @@ where
         out_height,
         container.timescale,
         opts.codec,
+        color,
     )
     .with_context(|| {
         format!(
@@ -384,6 +448,7 @@ where
         container.audio_track.as_ref(),
         container.timecode_track.as_ref(),
     )?;
+    opts.check_outputs(&output_mov_path)?;
     partial.commit(&output_mov_path).with_context(|| {
         format!(
             "Failed to move finished output into place at '{}'",
@@ -393,7 +458,7 @@ where
 
     // Optional FCPXML v1.11 Sidecar generation (`--fcpxml`)
     let output_fcpxml_path = if opts.emit_fcpxml {
-        let fcpxml_path = output_dir.join(format!("{}.fcpxml", stem));
+        let fcpxml_path = output_mov_path.with_extension("fcpxml");
         write_fcpxml_sidecar(
             &fcpxml_path,
             &output_mov_path,

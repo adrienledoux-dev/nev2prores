@@ -62,6 +62,23 @@ pub fn generate_fcpxml_v1_11(
         .target_kelvin
         .unwrap_or(container.metadata.color_temperature_kelvin);
     let effective_tint = params.target_tint.unwrap_or(0.0);
+    // A baked-in LUT turns the picture into Rec. 709, so it must not be relabelled as N-Log.
+    let (color_space, color_override, transfer, primaries, raw_to_log) = match params.lut {
+        None => (
+            "9-1-9 (Rec. 2020)",
+            "Rec. 2020 N-Log",
+            "Nikon N-Log".to_string(),
+            "ITU-R BT.2020",
+            1,
+        ),
+        Some(ref lut) => (
+            "1-1-1 (Rec. 709)",
+            "1-1-1 (Rec. 709)",
+            format!("Baked LUT: {}", lut.title),
+            "ITU-R BT.709",
+            0,
+        ),
+    };
     let shutter_str = container.metadata.shutter_display();
     let wb_gains = container.metadata.wb_rb_levels;
 
@@ -70,14 +87,14 @@ pub fn generate_fcpxml_v1_11(
 <!DOCTYPE fcpxml>
 <fcpxml version="1.11">
     <resources>
-        <format id="r1" name="FFVideoFormat{out_h}p{fps_int}" frameDuration="{frame_dur}/{timescale}s" width="{out_w}" height="{out_h}" colorSpace="9-1-9 (Rec. 2020)"/>
-        <asset id="r2" name="{clip_name}" src="{file_url}" start="{start_ticks}/{timescale}s" duration="{total_dur}/{timescale}s" hasVideo="1" hasAudio="{has_audio}" format="r1" audioSources="1" audioChannels="{audio_channels}" audioRate="{audio_rate}" colorSpaceOverride="Rec. 2020 N-Log">
+        <format id="r1" name="FFVideoFormat{out_h}p{fps_int}" frameDuration="{frame_dur}/{timescale}s" width="{out_w}" height="{out_h}" colorSpace="{color_space}"/>
+        <asset id="r2" name="{clip_name}" src="{file_url}" start="{start_ticks}/{timescale}s" duration="{total_dur}/{timescale}s" hasVideo="1" hasAudio="{has_audio}" format="r1" audioSources="1" audioChannels="{audio_channels}" audioRate="{audio_rate}" colorSpaceOverride="{color_override}">
             <media-rep kind="original-media" src="{file_url}"/>
             <metadata>
                 <md key="com.apple.proapps.mio.cameraName" value="{camera_model}"/>
                 <md key="com.apple.proapps.mio.cameraISO" value="{iso}"/>
                 <md key="com.apple.proapps.mio.shutterSpeed" value="{shutter_str}"/>
-                <md key="com.apple.proapps.studio.rawToLogConversion" value="1"/>
+                <md key="com.apple.proapps.studio.rawToLogConversion" value="{raw_to_log}"/>
                 <md key="com.nikon.nraw.lensModel" value="{lens}"/>
                 <md key="com.nikon.nraw.kelvin" value="{effective_kelvin}"/>
                 <md key="com.nikon.nraw.tint" value="{effective_tint:.2}"/>
@@ -85,8 +102,8 @@ pub fn generate_fcpxml_v1_11(
                 <md key="com.nikon.nraw.asShotWBGains" value="{r_gain:.4},{b_gain:.4},{g1_gain:.4},{g2_gain:.4}"/>
                 <md key="com.nikon.nraw.blackLevelsRGGB" value="{bl0},{bl1},{bl2},{bl3}"/>
                 <md key="com.nikon.nraw.transcodeCodec" value="{codec_name}"/>
-                <md key="com.nikon.nraw.transferFunction" value="Nikon N-Log"/>
-                <md key="com.nikon.nraw.colorPrimaries" value="ITU-R BT.2020"/>
+                <md key="com.nikon.nraw.transferFunction" value="{transfer}"/>
+                <md key="com.nikon.nraw.colorPrimaries" value="{primaries}"/>
             </metadata>
         </asset>
     </resources>
@@ -103,6 +120,7 @@ pub fn generate_fcpxml_v1_11(
     </library>
 </fcpxml>
 "#,
+        transfer = xml_escape(&transfer),
         out_w = out_w,
         out_h = out_h,
         fps_int = fps.round() as u32,

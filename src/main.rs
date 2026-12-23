@@ -188,6 +188,7 @@ fn main() -> Result<()> {
         scale: args.scale.into(),
         emit_fcpxml: args.fcpxml,
         ring_buffer_capacity: 4,
+        ..TranscodeOptions::default()
     };
 
     if args.inspect_only {

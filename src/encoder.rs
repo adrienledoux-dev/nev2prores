@@ -82,6 +82,53 @@ impl ProResCodec {
     }
 }
 
+/// Colour tags written to the output file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputColor {
+    /// N-Log in Rec. 2020 (`nclc` 9-1-9).
+    #[default]
+    NLogRec2020,
+    /// A display LUT was baked in; the picture is tagged Rec. 709 (`nclc` 1-1-1).
+    LutRec709,
+}
+
+impl OutputColor {
+    pub fn for_params(params: &ColorPipelineParams) -> Self {
+        if params.lut.is_some() {
+            Self::LutRec709
+        } else {
+            Self::NLogRec2020
+        }
+    }
+
+    /// QuickTime `nclc` primaries, transfer and matrix indices.
+    fn nclc(self) -> [u16; 3] {
+        match self {
+            Self::NLogRec2020 => [9, 1, 9],
+            Self::LutRec709 => [1, 1, 1],
+        }
+    }
+
+    /// CoreMedia primaries, transfer function and YCbCr matrix constants.
+    fn cm_keys(self) -> [CFStringRef; 3] {
+        // SAFETY: These are immutable constant strings exported by CoreMedia.
+        unsafe {
+            match self {
+                Self::NLogRec2020 => [
+                    kCMFormatDescriptionColorPrimaries_ITU_R_2020,
+                    kCMFormatDescriptionTransferFunction_ITU_R_2020,
+                    kCMFormatDescriptionYCbCrMatrix_ITU_R_2020,
+                ],
+                Self::LutRec709 => [
+                    kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
+                    kCMFormatDescriptionTransferFunction_ITU_R_709_2,
+                    kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2,
+                ],
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Apple CoreMedia / CoreVideo / VideoToolbox C FFI Declarations
 // ============================================================================
@@ -243,6 +290,9 @@ extern "C" {
     static kCMFormatDescriptionColorPrimaries_ITU_R_2020: CFStringRef;
     static kCMFormatDescriptionTransferFunction_ITU_R_2020: CFStringRef;
     static kCMFormatDescriptionYCbCrMatrix_ITU_R_2020: CFStringRef;
+    static kCMFormatDescriptionColorPrimaries_ITU_R_709_2: CFStringRef;
+    static kCMFormatDescriptionTransferFunction_ITU_R_709_2: CFStringRef;
+    static kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2: CFStringRef;
 
     // CoreMedia sample & block buffer functions
     fn CMSampleBufferGetDataBuffer(sbuf: CMSampleBufferRef) -> CMBlockBufferRef;
@@ -489,7 +539,9 @@ impl VideoToolboxProResEncoder {
         height: u32,
         timescale: u32,
         codec: ProResCodec,
+        color: OutputColor,
     ) -> Result<Self, EncoderError> {
+        let [primaries, transfer, matrix] = color.cm_keys();
         let callback_state = Box::new(CallbackState {
             packets: Mutex::new(Vec::new()),
         });
@@ -529,22 +581,22 @@ impl VideoToolboxProResEncoder {
                 kVTCompressionPropertyKey_AllowFrameReordering,
                 kCFBooleanFalse as CFTypeRef,
             );
-            // Set ITU-R BT.2020 (`9-1-9`) color tags on the VideoToolbox session so QuickTime ColorSync
+            // Set the color tags (ITU-R BT.2020 `9-1-9` for N-Log) on the VideoToolbox session so QuickTime ColorSync
             // does not apply a spurious linear-to-gamma lift on N-Log data while FCPXML overrides to N-Log.
             let _ = VTSessionSetProperty(
                 session,
                 kVTCompressionPropertyKey_ColorPrimaries,
-                kCMFormatDescriptionColorPrimaries_ITU_R_2020 as CFTypeRef,
+                primaries as CFTypeRef,
             );
             let _ = VTSessionSetProperty(
                 session,
                 kVTCompressionPropertyKey_TransferFunction,
-                kCMFormatDescriptionTransferFunction_ITU_R_2020 as CFTypeRef,
+                transfer as CFTypeRef,
             );
             let _ = VTSessionSetProperty(
                 session,
                 kVTCompressionPropertyKey_YCbCrMatrix,
-                kCMFormatDescriptionYCbCrMatrix_ITU_R_2020 as CFTypeRef,
+                matrix as CFTypeRef,
             );
 
             let prep_status = VTCompressionSessionPrepareToEncodeFrames(session);
@@ -637,24 +689,26 @@ impl VideoToolboxProResEncoder {
             return Err(EncoderError::Metal(e));
         }
 
-        // 3. Attach ITU-R BT.2020 (`nclc` 9-1-9) color tags to the CVPixelBuffer (`kCVAttachmentMode_ShouldPropagate = 1`)
+        // 3. Attach the color tags to the CVPixelBuffer (`kCVAttachmentMode_ShouldPropagate = 1`)
+        let [primaries, transfer, matrix] = OutputColor::for_params(params).cm_keys();
+        // SAFETY: `pixel_buffer` is retained and the keys/values are CoreVideo/CoreMedia constants.
         unsafe {
             CVBufferSetAttachment(
                 pixel_buffer,
                 kCVImageBufferColorPrimariesKey,
-                kCMFormatDescriptionColorPrimaries_ITU_R_2020 as CFTypeRef,
+                primaries as CFTypeRef,
                 1,
             );
             CVBufferSetAttachment(
                 pixel_buffer,
                 kCVImageBufferTransferFunctionKey,
-                kCMFormatDescriptionTransferFunction_ITU_R_2020 as CFTypeRef,
+                transfer as CFTypeRef,
                 1,
             );
             CVBufferSetAttachment(
                 pixel_buffer,
                 kCVImageBufferYCbCrMatrixKey,
-                kCMFormatDescriptionYCbCrMatrix_ITU_R_2020 as CFTypeRef,
+                matrix as CFTypeRef,
                 1,
             );
         }
@@ -1022,6 +1076,7 @@ pub struct QuickTimeMovWriter {
     height: u16,
     timescale: u32,
     codec: ProResCodec,
+    color: OutputColor,
     mdat_start_offset: u64,
     video_samples: Vec<WrittenVideoSample>,
     audio_chunks: Vec<WrittenAudioChunk>,
@@ -1035,6 +1090,7 @@ impl QuickTimeMovWriter {
         height: u32,
         timescale: u32,
         codec: ProResCodec,
+        color: OutputColor,
     ) -> Result<Self, EncoderError> {
         let file = File::create(output_path)?;
         let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
@@ -1060,6 +1116,7 @@ impl QuickTimeMovWriter {
             height: height as u16,
             timescale: timescale.max(1),
             codec,
+            color,
             mdat_start_offset,
             video_samples: Vec::new(),
             audio_chunks: Vec::new(),
@@ -1146,6 +1203,7 @@ impl QuickTimeMovWriter {
             self.timescale,
             total_video_duration,
             self.codec,
+            self.color,
             &self.video_samples,
             if has_tmcd { Some(3) } else { None },
         );
@@ -1172,7 +1230,12 @@ impl QuickTimeMovWriter {
         push_atom(
             &mut udta,
             b"NLOG",
-            b"Nikon N-Log / ITU-R BT.2020 Scene-Linear RAW Transcode",
+            match self.color {
+                OutputColor::NLogRec2020 => {
+                    b"Nikon N-Log / ITU-R BT.2020 Scene-Linear RAW Transcode".as_slice()
+                }
+                OutputColor::LutRec709 => b"Nikon N-RAW with baked-in LUT / Rec. 709".as_slice(),
+            },
         );
         push_atom(&mut moov, b"udta", &udta);
 
@@ -1281,6 +1344,7 @@ fn build_video_trak_atom(
     timescale: u32,
     duration: u64,
     codec: ProResCodec,
+    color: OutputColor,
     samples: &[WrittenVideoSample],
     tmcd_track_id: Option<u32>,
 ) -> Vec<u8> {
@@ -1350,15 +1414,15 @@ fn build_video_trak_atom(
     sample_entry[82..84].copy_from_slice(&depth.to_be_bytes());
     sample_entry[84..86].copy_from_slice(&(-1i16).to_be_bytes()); // color_table_id = -1
 
-    // Append `colr` (`nclc`) `9-1-9` extension atom inside the VideoSampleEntry:
+    // Append `colr` (`nclc`) extension atom inside the VideoSampleEntry. For N-Log this is `9-1-9`:
     //   Primaries Index = 9 (ITU-R BT.2020)
     //   Transfer Function Index = 1 (ITU-R BT.2020 `9-1-9`, avoiding QuickTime linear gamma double-lift)
     //   Matrix Index = 9 (ITU-R BT.2020 non-constant luminance)
     let mut colr_payload = Vec::with_capacity(10);
     colr_payload.extend_from_slice(b"nclc");
-    colr_payload.extend_from_slice(&9u16.to_be_bytes()); // ITU_R_2020 Primaries
-    colr_payload.extend_from_slice(&1u16.to_be_bytes()); // ITU_R_2020 Transfer (9-1-9)
-    colr_payload.extend_from_slice(&9u16.to_be_bytes()); // ITU_R_2020 Matrix
+    for index in color.nclc() {
+        colr_payload.extend_from_slice(&index.to_be_bytes());
+    }
     push_atom(&mut sample_entry, b"colr", &colr_payload);
 
     // Append `fiel` (progressive scan = 1, 0) and `pasp` (1:1 aspect ratio)

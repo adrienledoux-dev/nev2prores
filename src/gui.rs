@@ -758,6 +758,7 @@ impl Nev2ProResGuiApp {
             scale: self.scale,
             emit_fcpxml: self.emit_fcpxml,
             ring_buffer_capacity: 4,
+            ..TranscodeOptions::default()
         }
     }
 

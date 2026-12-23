@@ -55,6 +55,7 @@ fn test_full_end_to_end_nev_to_prores4444_and_fcpxml() {
         scale: ScaleMode::Full,
         emit_fcpxml: true,
         ring_buffer_capacity: 4,
+        ..TranscodeOptions::default()
     };
 
     let report = transcode_nev_file(&nev_path, &out_dir, &opts, &mut gpu)
@@ -290,6 +291,7 @@ fn test_prores422hq_half_scale_transcode() {
         scale: ScaleMode::Half,
         emit_fcpxml: false,
         ring_buffer_capacity: 2,
+        ..TranscodeOptions::default()
     };
 
     let report = transcode_nev_file(&nev_path, &out_dir, &opts, &mut gpu)
