@@ -42,6 +42,9 @@
 
 Zero FFmpeg subprocess wrappers are used.
 
+> [!IMPORTANT]
+> **Clips straight from a Nikon Z8 or Z9 can't be converted yet without an extra decoder.** They use compressed TicoRAW, which needs a separately licensed plugin that isn't included. Without it you can read their metadata, but not preview or convert them. Synthetic samples and uncompressed 12, 14 and 16-bit Bayer `.nev` files work out of the box. Built-in support is being [investigated](docs/R3D_SDK_SPIKE.md).
+
 ---
 
 ## Key Features (v0.2.1)
