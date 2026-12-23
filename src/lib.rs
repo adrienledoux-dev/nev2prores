@@ -10,11 +10,11 @@ pub mod metal_pipeline;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 
 use crate::decoder::{BoundedDecodePipeline, NativeTicoRawDecoder};
 use crate::demuxer::{build_synthetic_nev_with_bit_depth, demux_nev_file, NevDemuxedContainer};
@@ -180,9 +180,56 @@ pub fn transcode_nev_file(
     transcode_nev_file_with_progress(input_nev, output_dir, opts, gpu, None, |_, _| {})
 }
 
+/// Typed transcode failures that callers (GUI, CLI `--json`, MCP server) need to tell apart.
+#[derive(Debug, thiserror::Error)]
+pub enum TranscodeError {
+    #[error("Transcode cancelled by user")]
+    Cancelled,
+    #[error("Output file '{}' already exists", .0.display())]
+    OutputExists(PathBuf),
+}
+
+/// In-progress `.mov` output. The file is written under a hidden temporary name and only renamed to
+/// its final name once complete, so a failed or cancelled job removes its own partial file and never
+/// touches an earlier finished export.
+struct PartialOutput {
+    temp_path: PathBuf,
+    committed: bool,
+}
+
+impl PartialOutput {
+    fn new(final_path: &Path) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let stem = final_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        Self {
+            temp_path: final_path
+                .with_file_name(format!(".{stem}.{}-{id}.partial.mov", std::process::id())),
+            committed: false,
+        }
+    }
+
+    fn commit(mut self, final_path: &Path) -> std::io::Result<()> {
+        std::fs::rename(&self.temp_path, final_path)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PartialOutput {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
 /// Runs the full 4-stage native transcode pipeline on a single `.nev` file, invoking
 /// `on_progress(completed_frames, total_frames)` as each frame is hardware-encoded,
-/// and checking `cancel_flag` so partial `.mov` files are deleted cleanly upon cancellation.
+/// and checking `cancel_flag` between frames. Partial `.mov` files are deleted on cancellation or error.
 pub fn transcode_nev_file_with_progress<F>(
     input_nev: &Path,
     output_dir: &Path,
@@ -252,8 +299,10 @@ where
         None
     };
 
+    // Declared before `mov_writer` so the file handle is closed before the partial file is removed.
+    let partial = PartialOutput::new(&output_mov_path);
     let mut mov_writer = QuickTimeMovWriter::create(
-        &output_mov_path,
+        &partial.temp_path,
         out_width,
         out_height,
         container.timescale,
@@ -267,67 +316,48 @@ where
     })?;
 
     // Stream frames: CPU TicoRAW decode -> Metal GPU Debayer & N-Log -> VideoToolbox ProRes / 16-bit b64a -> .mov
-    let mut frames_transcoded = 0usize;
-    for decoded_res in decode_pipeline.receiver().iter() {
-        if cancel_flag
+    let is_cancelled = || {
+        cancel_flag
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
-        {
-            drop(mov_writer);
-            drop(vt_encoder);
-            let _ = std::fs::remove_file(&output_mov_path);
-            bail!("Transcode cancelled by user");
+    };
+    let mut frames_transcoded = 0usize;
+    for decoded_res in decode_pipeline.receiver().iter() {
+        if is_cancelled() {
+            return Err(TranscodeError::Cancelled.into());
         }
-
-        let decoded_frame = match decoded_res {
-            Ok(frame) => frame,
-            Err(e) => {
-                drop(mov_writer);
-                drop(vt_encoder);
-                let _ = std::fs::remove_file(&output_mov_path);
-                return Err(e).context("TicoRAW frame decode failed");
-            }
-        };
+        let decoded_frame = decoded_res.context("TicoRAW frame decode failed")?;
 
         if let Some(ref mut vt) = vt_encoder {
-            let packets = match vt.encode_bayer_frame_with_metal(
-                gpu,
-                &decoded_frame.bayer_rggb,
-                &params,
-                decoded_frame.pts,
-                decoded_frame.duration,
-            ) {
-                Ok(pkts) => pkts,
-                Err(e) => {
-                    drop(mov_writer);
-                    drop(vt_encoder);
-                    let _ = std::fs::remove_file(&output_mov_path);
-                    return Err(e).context("Failed to encode frame via Metal + VideoToolbox");
-                }
-            };
+            let packets = vt
+                .encode_bayer_frame_with_metal(
+                    gpu,
+                    &decoded_frame.bayer_rggb,
+                    &params,
+                    decoded_frame.pts,
+                    decoded_frame.duration,
+                )
+                .context("Failed to encode frame via Metal + VideoToolbox")?;
             for pkt in &packets {
                 mov_writer.write_video_packet(pkt)?;
             }
         } else {
-            let pkt = match encode_uncompressed_b64a_frame_with_metal(
+            let pkt = encode_uncompressed_b64a_frame_with_metal(
                 gpu,
                 &decoded_frame.bayer_rggb,
                 &params,
                 decoded_frame.pts,
                 decoded_frame.duration,
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    drop(mov_writer);
-                    let _ = std::fs::remove_file(&output_mov_path);
-                    return Err(e).context("Failed to encode 16-bit b64a frame via Metal");
-                }
-            };
+            )
+            .context("Failed to encode 16-bit b64a frame via Metal")?;
             mov_writer.write_video_packet(&pkt)?;
         }
 
         frames_transcoded += 1;
         on_progress(frames_transcoded, total_frames);
+    }
+    if is_cancelled() {
+        return Err(TranscodeError::Cancelled.into());
     }
 
     // Flush remaining frames from VideoToolbox if active
@@ -353,6 +383,12 @@ where
         container.audio_track.as_ref(),
         container.timecode_track.as_ref(),
     )?;
+    partial.commit(&output_mov_path).with_context(|| {
+        format!(
+            "Failed to move finished output into place at '{}'",
+            output_mov_path.display()
+        )
+    })?;
 
     // Optional FCPXML v1.11 Sidecar generation (`--fcpxml`)
     let output_fcpxml_path = if opts.emit_fcpxml {

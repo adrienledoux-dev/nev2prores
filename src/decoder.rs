@@ -526,6 +526,11 @@ impl BoundedDecodePipeline {
 
 impl Drop for BoundedDecodePipeline {
     fn drop(&mut self) {
+        // Disconnect the receiver *before* joining. A consumer that stops early (decode error,
+        // encoder error, cancellation) leaves the producer blocked in `tx.send()` on a full
+        // channel; joining while `rx` is still alive would deadlock on any clip longer than the
+        // ring buffer.
+        drop(std::mem::replace(&mut self.rx, crossbeam_channel::never()));
         if let Some(handle) = self.producer_handle.take() {
             let _ = handle.join();
         }
@@ -590,6 +595,38 @@ mod tests {
                 DecoderError::UnsupportedCameraBitstream { .. }
             ));
         }
+    }
+
+    #[test]
+    fn test_dropping_pipeline_early_on_long_clip_does_not_deadlock() {
+        // 200 undecodable frames with a 4-frame ring buffer, like a real camera clip: the consumer
+        // stops at the first error while the producer still has many frames to send.
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("opaque.nev");
+        std::fs::write(&path, vec![0xABu8; 512]).expect("write opaque payload");
+        let frames = (0..200)
+            .map(|i| FrameDescriptor {
+                frame_index: i,
+                file_offset: 0,
+                byte_size: 512,
+                pts: i as u64 * 1001,
+                duration: 1001,
+            })
+            .collect();
+
+        let (done_tx, done_rx) = bounded(1);
+        thread::spawn(move || {
+            let decoder = Arc::new(NativeTicoRawDecoder::default());
+            let pipeline = BoundedDecodePipeline::spawn(path, frames, 128, 72, decoder, 4, None);
+            let first = pipeline.receiver().recv().expect("one item");
+            drop(pipeline);
+            let _ = done_tx.send(first.is_err());
+        });
+        assert_eq!(
+            done_rx.recv_timeout(std::time::Duration::from_secs(20)),
+            Ok(true),
+            "dropping the pipeline early must not hang"
+        );
     }
 
     #[test]

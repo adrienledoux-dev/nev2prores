@@ -218,6 +218,48 @@ fn test_transcode_cancellation_deletes_incomplete_mov() {
         !out_dir.join("CANCEL_CLIP.mov").exists(),
         "cancelled transcode must clean up incomplete .mov output file"
     );
+    assert_eq!(
+        fs::read_dir(&out_dir).map(|d| d.count()).unwrap_or(0),
+        0,
+        "no hidden partial file may be left behind"
+    );
+}
+
+#[test]
+fn test_cancelled_retranscode_keeps_previous_export() {
+    let dir = tempdir().expect("create tempdir");
+    let nev_path = dir.path().join("KEEP.NEV");
+    let out_dir = dir.path().join("out");
+    let frame = vec![1000u16; 128 * 72];
+    let nev_bytes = build_synthetic_nev(
+        128,
+        72,
+        &vec![frame; 12],
+        [1.95, 1.45, 1.0, 1.0],
+        [150; 4],
+        800,
+    );
+    fs::write(&nev_path, nev_bytes).expect("write synthetic .nev");
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::write(out_dir.join("KEEP.mov"), b"earlier export").unwrap();
+
+    let mut gpu = MetalColorPipeline::new().expect("Metal GPU should initialize");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_from_progress = cancel.clone();
+    let res = transcode_nev_file_with_progress(
+        &nev_path,
+        &out_dir,
+        &TranscodeOptions::default(),
+        &mut gpu,
+        Some(cancel),
+        move |_, _| cancel_from_progress.store(true, std::sync::atomic::Ordering::Relaxed),
+    );
+    assert!(res.is_err(), "mid-clip cancel must return Err");
+    assert_eq!(
+        fs::read(out_dir.join("KEEP.mov")).unwrap(),
+        b"earlier export"
+    );
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 1);
 }
 
 #[test]
