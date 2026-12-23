@@ -579,6 +579,14 @@ pub fn nikon_nlog_decode(v: f32) -> f32 {
     }
 }
 
+/// Converts normalized Nikon N-Log `[0.0, 1.0]` back to scene-linear via the official N-Log inverse
+/// and applies a soft filmic Rec.709 monitoring tone curve.
+pub fn nlog_to_display_gamma(v: f32) -> f32 {
+    let linear = nikon_nlog_decode(v);
+    let mapped = linear / (1.0 + linear * 0.35);
+    mapped.powf(1.0 / 2.2).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

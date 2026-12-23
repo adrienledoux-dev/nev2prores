@@ -1,12 +1,16 @@
+pub mod api_error;
+pub mod clips;
 pub mod decoder;
 pub mod demuxer;
 pub mod encoder;
 pub mod fcpxml;
 pub mod gui;
+pub mod jobs;
 pub mod lut;
 pub mod metadata;
 pub mod metal_pipeline;
 pub mod range;
+pub mod service;
 
 use std::fs::File;
 use std::io::BufReader;
@@ -496,12 +500,20 @@ pub fn generate_sample_nev_file(path: &Path) -> Result<()> {
 
 /// Generates a synthetic 1920x1080 12-bit or 14-bit RGGB `.nev` test file.
 pub fn generate_sample_nev_file_with_bit_depth(path: &Path, bit_depth: u16) -> Result<()> {
+    generate_sample_nev_file_with_frames(path, bit_depth, 24)
+}
+
+/// Generates a synthetic 1920x1080 `.nev` test file with `num_frames` frames at 23.976 fps.
+pub fn generate_sample_nev_file_with_frames(
+    path: &Path,
+    bit_depth: u16,
+    num_frames: usize,
+) -> Result<()> {
     let bit_depth = if bit_depth >= 14 { 14 } else { 12 };
     let white_level = if bit_depth == 14 { 16383u16 } else { 4095u16 };
     let black = if bit_depth == 14 { 600u16 } else { 150u16 };
     let width = 1920u16;
     let height = 1080u16;
-    let num_frames = 24usize;
     let wb_rb_levels = [1.95f32, 1.42f32, 1.0f32, 1.0f32];
     let black_level = [black, black, black, black];
 

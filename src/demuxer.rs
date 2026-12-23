@@ -66,6 +66,8 @@ pub struct NevDemuxedContainer {
     pub width: u32,
     pub height: u32,
     pub bit_depth: u16,
+    /// False when the file does not state a sensor bit depth and `bit_depth` is an assumption.
+    pub bit_depth_recorded: bool,
     pub timescale: u32,
     pub duration: u64,
     pub frames: Vec<FrameDescriptor>,
@@ -202,6 +204,7 @@ struct RawTrackData {
     stsd_width: u16,
     stsd_height: u16,
     bit_depth: u16,
+    bit_depth_recorded: bool,
     // Audio stsd fields
     audio_channels: u16,
     audio_sample_bits: u16,
@@ -318,6 +321,7 @@ pub fn demux_nev_reader<R: Read + Seek>(reader: &mut R) -> Result<NevDemuxedCont
         width,
         height,
         bit_depth,
+        bit_depth_recorded: video_track.bit_depth_recorded,
         timescale: video_track.timescale.max(1),
         duration: video_track.duration,
         frames,
@@ -557,7 +561,9 @@ fn parse_stsd_box<R: Read + Seek>(
             if entry.len() >= 84 {
                 let depth = u16::from_be_bytes([entry[82], entry[83]]);
                 if depth == 12 || depth == 14 || depth == 16 || depth == 24 {
+                    // 24 is the generic QuickTime "colour" depth, not a sensor bit depth.
                     track.bit_depth = if depth == 24 { 12 } else { depth };
+                    track.bit_depth_recorded = depth != 24;
                 }
             }
         }

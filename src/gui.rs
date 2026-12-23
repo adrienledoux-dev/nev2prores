@@ -17,7 +17,7 @@ use crate::decoder::{NativeTicoRawDecoder, TicoRawDecoder};
 use crate::demuxer::{demux_nev_file, NevDemuxedContainer};
 use crate::encoder::ProResCodec;
 use crate::lut::CubeLut3D;
-use crate::metadata::nikon_nlog_decode;
+use crate::metadata::nlog_to_display_gamma;
 use crate::metal_pipeline::{ColorPipelineParams, MetalColorPipeline, ScaleMode};
 use crate::{
     generate_sample_nev_file, transcode_nev_file_with_progress, TranscodeOptions, TranscodeReport,
@@ -843,14 +843,6 @@ impl Nev2ProResGuiApp {
             }
         }
     }
-}
-
-/// Converts normalized Nikon N-Log `[0.0, 1.0]` back to scene-linear via the official N-Log inverse
-/// and applies a soft filmic Rec.709 monitoring tone curve.
-fn nlog_to_display_gamma(v: f32) -> f32 {
-    let linear = nikon_nlog_decode(v);
-    let mapped = linear / (1.0 + linear * 0.35);
-    mapped.powf(1.0 / 2.2).clamp(0.0, 1.0)
 }
 
 /// Draws a compact 64-bin RGB N-Log Histogram Scope with official Nikon N-Log Black (`128`) and
